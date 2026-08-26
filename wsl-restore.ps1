@@ -1,0 +1,974 @@
+# WSL Restore Script - Interactive Edition with File Browser
+# Run as Administrator
+
+param(
+    [string]$BackupPath = "",
+    [string]$DefaultInstallRoot
+)
+
+# ============================================================================
+# PREVENT AUTO-CLOSE
+# ============================================================================
+
+function Pause-Script {
+    Write-Host "`nPress any key to exit..." -ForegroundColor Cyan
+    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+}
+
+trap {
+    Write-Host "`nAn error occurred: $_" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    Pause-Script
+    exit 1
+}
+
+# ============================================================================
+# OUTPUT HELPERS
+# ============================================================================
+
+function Write-Header {
+    param([string]$text)
+    Write-Host ""
+    Write-Host "=============================================================" -ForegroundColor Cyan
+    Write-Host "  $text" -ForegroundColor Cyan
+    Write-Host "=============================================================" -ForegroundColor Cyan
+}
+
+function Write-Step {
+    param([string]$step, [string]$text)
+    Write-Host "[$step] " -ForegroundColor Yellow -NoNewline
+    Write-Host $text -ForegroundColor White
+}
+
+function Write-Success {
+    param([string]$text)
+    Write-Host "  [OK] " -ForegroundColor Green -NoNewline
+    Write-Host $text -ForegroundColor White
+}
+
+function Write-Info {
+    param([string]$text)
+    Write-Host "  [i] " -ForegroundColor Cyan -NoNewline
+    Write-Host $text -ForegroundColor Gray
+}
+
+function Write-Warning {
+    param([string]$text)
+    Write-Host "  [!] " -ForegroundColor Yellow -NoNewline
+    Write-Host $text -ForegroundColor Yellow
+}
+
+function Write-Error-Custom {
+    param([string]$text)
+    Write-Host "  [X] " -ForegroundColor Red -NoNewline
+    Write-Host $text -ForegroundColor Red
+}
+
+# ============================================================================
+# STEP COUNTER (so numbering can't drift out of sync with what's printed)
+# ============================================================================
+
+$script:StepTotal = 0
+$script:StepCurrent = 0
+
+function Start-StepCounter {
+    param([int]$total)
+    $script:StepTotal = $total
+    $script:StepCurrent = 0
+}
+
+function Write-NextStep {
+    param([string]$text)
+    $script:StepCurrent++
+    Write-Step "$($script:StepCurrent)/$($script:StepTotal)" $text
+}
+
+# ============================================================================
+# INPUT HELPERS
+# ============================================================================
+
+function Read-HostWithDefault {
+    param(
+        [string]$Prompt,
+        [string]$Default = "",
+        [scriptblock]$Validate = $null,
+        [string]$ValidationMessage = "Invalid input, please try again."
+    )
+    while ($true) {
+        $promptText = if ($Default) { "$Prompt (Enter for '$Default')" } else { $Prompt }
+        $value = (Read-Host $promptText).Trim()
+        if ([string]::IsNullOrWhiteSpace($value)) { $value = $Default }
+
+        if ($Validate -and !(& $Validate $value)) {
+            Write-Warning $ValidationMessage
+            continue
+        }
+        return $value
+    }
+}
+
+function Confirm-Action {
+    param(
+        [string]$Prompt,
+        [bool]$DefaultYes = $false
+    )
+    $suffix = if ($DefaultYes) { "[Y/n]" } else { "[y/N]" }
+    while ($true) {
+        $resp = (Read-Host "$Prompt $suffix").Trim()
+        if ([string]::IsNullOrWhiteSpace($resp)) { return $DefaultYes }
+        if ($resp -match '^(?i)y(es)?$') { return $true }
+        if ($resp -match '^(?i)n(o)?$') { return $false }
+        Write-Warning "Please enter y or n."
+    }
+}
+
+function Test-ValidDistroName {
+    param([string]$name)
+    if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    if ($name -match '[\\/:\*\?"<>\|]') { return $false }
+    return $true
+}
+
+# ============================================================================
+# FOLDER / FILE BROWSER (gsudo-safe dialogs)
+# ============================================================================
+
+function Show-FolderBrowser {
+    param(
+        [string]$Description = "Select WSL Backup Folder",
+        [string]$InitialDirectory = $BackupPath
+    )
+
+    # Shell.Application COM object - works reliably in gsudo/elevated sessions.
+    # WinForms dialogs fail silently in gsudo due to window station isolation.
+    $shell = New-Object -ComObject Shell.Application
+    $folder = $shell.BrowseForFolder(0, $Description, 0, 17)  # 17 = This PC root, allows browsing all drives
+
+    if ($null -ne $folder) {
+        return $folder.Self.Path
+    }
+    return $null
+}
+
+function Show-FolderDropPicker {
+    param(
+        [string]$Description = "Select WSL Backups Folder",
+        [string]$InitialDirectory = $BackupPath
+    )
+
+    # A real drag-and-drop surface needs a live WinForms message loop, which is
+    # exactly what fails silently when run in-process under gsudo elevation (see
+    # note on Show-FolderBrowser above). So this spins up a small standalone
+    # PowerShell process to host the window - the same "separate process" trick
+    # Show-FileBrowser already relies on for gsudo-safe dialogs - and hands the
+    # chosen path back via a temp file. Its own Browse button still uses the
+    # proven Shell.Application dialog rather than a WinForms one, for the same
+    # reason. If the picker process can't be launched at all, this falls back to
+    # Show-FolderBrowser so the user is never left stuck.
+    $resultFile = [System.IO.Path]::GetTempFileName()
+    $pickerScript = [System.IO.Path]::GetTempFileName() + ".ps1"
+    Remove-Item $resultFile -Force -ErrorAction SilentlyContinue
+
+    $pickerCode = @'
+param([string]$ResultFile, [string]$InitialDir, [string]$PickerDescription)
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "Select WSL Backups Folder"
+$form.Size = New-Object System.Drawing.Size(480, 260)
+$form.StartPosition = "CenterScreen"
+$form.TopMost = $true
+$form.FormBorderStyle = "FixedDialog"
+$form.MaximizeBox = $false
+$form.MinimizeBox = $false
+
+$dropLabel = New-Object System.Windows.Forms.Label
+$dropLabel.Text = "$PickerDescription`n`nDrag && drop a folder here"
+$dropLabel.TextAlign = "MiddleCenter"
+$dropLabel.Dock = "Fill"
+$dropLabel.BackColor = [System.Drawing.Color]::WhiteSmoke
+$dropLabel.BorderStyle = "FixedSingle"
+$dropLabel.Font = New-Object System.Drawing.Font("Segoe UI", 11)
+$dropLabel.AllowDrop = $true
+
+$buttonPanel = New-Object System.Windows.Forms.Panel
+$buttonPanel.Dock = "Bottom"
+$buttonPanel.Height = 45
+
+$browseButton = New-Object System.Windows.Forms.Button
+$browseButton.Text = "Browse..."
+$browseButton.Size = New-Object System.Drawing.Size(110, 32)
+$browseButton.Location = New-Object System.Drawing.Point(240, 6)
+
+$cancelButton = New-Object System.Windows.Forms.Button
+$cancelButton.Text = "Cancel"
+$cancelButton.Size = New-Object System.Drawing.Size(110, 32)
+$cancelButton.Location = New-Object System.Drawing.Point(360, 6)
+
+$buttonPanel.Controls.Add($browseButton)
+$buttonPanel.Controls.Add($cancelButton)
+$form.Controls.Add($dropLabel)
+$form.Controls.Add($buttonPanel)
+
+$dropLabel.Add_DragEnter({
+    if ($args[1].Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+        $args[1].Effect = [System.Windows.Forms.DragDropEffects]::Copy
+    } else {
+        $args[1].Effect = [System.Windows.Forms.DragDropEffects]::None
+    }
+})
+
+$dropLabel.Add_DragDrop({
+    $paths = $args[1].Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+    if ($paths -and $paths.Count -gt 0) {
+        $p = $paths[0]
+        if ((Test-Path $p) -and !(Get-Item $p).PSIsContainer) { $p = Split-Path $p -Parent }
+        Set-Content -Path $ResultFile -Value $p -Encoding UTF8
+        $form.Close()
+    }
+})
+
+$browseButton.Add_Click({
+    $shell = New-Object -ComObject Shell.Application
+    $folder = $shell.BrowseForFolder(0, $PickerDescription, 0, 17)
+    if ($folder) {
+        Set-Content -Path $ResultFile -Value $folder.Self.Path -Encoding UTF8
+        $form.Close()
+    }
+})
+
+$cancelButton.Add_Click({ $form.Close() })
+
+[void][System.Windows.Forms.Application]::Run($form)
+'@
+
+    Set-Content -Path $pickerScript -Value $pickerCode -Encoding UTF8
+
+    try {
+        & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $pickerScript `
+            -ResultFile $resultFile -InitialDir $InitialDirectory -PickerDescription $Description
+    } catch {
+        Write-Warning "Drag-and-drop picker could not be launched - falling back to the standard folder browser."
+        Remove-Item $pickerScript -Force -ErrorAction SilentlyContinue
+        return (Show-FolderBrowser -Description $Description -InitialDirectory $InitialDirectory)
+    }
+
+    Remove-Item $pickerScript -Force -ErrorAction SilentlyContinue
+
+    if (Test-Path $resultFile) {
+        $content = (Get-Content $resultFile -Raw -ErrorAction SilentlyContinue)
+        Remove-Item $resultFile -Force -ErrorAction SilentlyContinue
+        if (![string]::IsNullOrWhiteSpace($content)) {
+            return $content.Trim()
+        }
+    }
+
+    return $null
+}
+
+function Show-FileBrowser {
+    param(
+        [string]$Title = "Select WSL Backup ZIP File",
+        [string]$InitialDirectory = $BackupPath,
+        [string]$Filter = "ZIP Files (*.zip)|*.zip|All Files (*.*)|*.*"
+    )
+
+    # Use a VBScript-hosted OpenFileDialog via a temp .vbs file.
+    # This is the most reliable method for showing open-file dialogs in gsudo sessions,
+    # where WinForms dialogs fail silently due to window station isolation.
+    $vbsPath = [System.IO.Path]::GetTempFileName() + ".vbs"
+    $resultPath = [System.IO.Path]::GetTempFileName()
+
+    $vbsContent = @"
+Dim dlg
+Set dlg = CreateObject("UserAccounts.CommonDialog")
+dlg.Filter = "$Filter"
+dlg.FilterIndex = 1
+dlg.InitialDir = "$InitialDirectory"
+dlg.Flags = 0
+If dlg.ShowOpen Then
+    Open "$resultPath" For Output As #1
+    Print #1, dlg.FileName
+    Close #1
+End If
+"@
+
+    try {
+        Set-Content -Path $vbsPath -Value $vbsContent -Encoding ASCII
+        Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`"" -Wait -WindowStyle Hidden | Out-Null
+
+        if (Test-Path $resultPath) {
+            $result = (Get-Content $resultPath -Raw).Trim()
+            Remove-Item $resultPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $vbsPath -Force -ErrorAction SilentlyContinue
+            if (![string]::IsNullOrWhiteSpace($result) -and (Test-Path $result)) {
+                return $result
+            }
+        }
+        Remove-Item $vbsPath -Force -ErrorAction SilentlyContinue
+        Remove-Item $resultPath -Force -ErrorAction SilentlyContinue
+    } catch {
+        # VBS fallback failed; drop through to manual entry
+    }
+
+    # Last resort: ask the user to type the path
+    Write-Warning "Automatic file browser unavailable in this session."
+    $manualPath = Read-HostWithDefault -Prompt "Enter the full path to the ZIP file (or leave blank to cancel)"
+    if (![string]::IsNullOrWhiteSpace($manualPath) -and (Test-Path $manualPath)) {
+        return $manualPath
+    }
+    return $null
+}
+
+# ============================================================================
+# BACKUP DISCOVERY
+# ============================================================================
+
+function Get-ExistingDistros {
+    $distros = @()
+    try {
+        $wslList = wsl --list --quiet 2>$null
+        if ($wslList) {
+            $wslList | ForEach-Object {
+                $name = $_ -replace "`0", '' -replace '\s+', ''
+                if (![string]::IsNullOrWhiteSpace($name)) {
+                    $distros += $name
+                }
+            }
+        }
+    } catch {
+        # Ignore
+    }
+    return $distros
+}
+
+function Find-Backups {
+    param([string]$path)
+
+    Write-Info "Searching for WSL backups in: $path"
+
+    $backups = @()
+
+    if (!(Test-Path $path)) {
+        Write-Warning "Backup directory not found: $path"
+        return $backups
+    }
+
+    # Look for backup folders
+    $folders = Get-ChildItem -Path $path -Directory -ErrorAction SilentlyContinue
+
+    foreach ($folder in $folders) {
+        $vhdxPath = Join-Path $folder.FullName "ext4.vhdx"
+        $metadataPath = Join-Path $folder.FullName "backup_metadata.json"
+
+        if (Test-Path $vhdxPath) {
+            $distroName = "Unknown"
+            $backupDate = $folder.CreationTime.ToString("yyyy-MM-dd HH:mm:ss")
+
+            if (Test-Path $metadataPath) {
+                try {
+                    $metadata = Get-Content $metadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($metadata.DistroName) { $distroName = $metadata.DistroName }
+                    if ($metadata.BackupDate) { $backupDate = $metadata.BackupDate }
+                } catch {
+                    # Silently fall back to defaults below
+                }
+            }
+
+            if ($distroName -eq "Unknown" -and $folder.Name -match '^(.+?)_\d{4}-\d{2}-\d{2}') {
+                $distroName = $matches[1]
+            }
+
+            $vhdxSize = 0
+            try { $vhdxSize = (Get-Item $vhdxPath).Length / 1GB } catch { $vhdxSize = 0 }
+
+            $backups += [PSCustomObject]@{
+                FolderName  = $folder.Name
+                FolderPath  = $folder.FullName
+                VHDXPath    = $vhdxPath
+                SizeGB      = [math]::Round($vhdxSize, 2)
+                BackupDate  = $backupDate
+                OriginalName = $distroName
+                HasConfig   = (Test-Path (Join-Path $folder.FullName ".wslconfig"))
+                HasWSLConf  = (Test-Path (Join-Path $folder.FullName "wsl.conf"))
+                IsCompressed = $false
+            }
+        }
+    }
+
+    # Also look for ZIP files
+    $zipFiles = Get-ChildItem -Path $path -Filter "*.zip" -ErrorAction SilentlyContinue
+    foreach ($zip in $zipFiles) {
+        $distroName = if ($zip.BaseName -match '^(.+?)_\d{4}-\d{2}-\d{2}') { $matches[1] } else { $zip.BaseName }
+
+        $backups += [PSCustomObject]@{
+            FolderName  = $zip.BaseName
+            FolderPath  = $zip.FullName
+            VHDXPath    = "(Compressed)"
+            SizeGB      = [math]::Round($zip.Length / 1GB, 2)
+            BackupDate  = $zip.CreationTime.ToString("yyyy-MM-dd HH:mm:ss")
+            OriginalName = $distroName
+            IsCompressed = $true
+            HasConfig   = $false
+            HasWSLConf  = $false
+        }
+    }
+
+    # Newest first, so the default (Enter) selection is the most recent backup
+    $backups = $backups | Sort-Object -Property @{
+        Expression = { try { [datetime]$_.BackupDate } catch { [datetime]::MinValue } }
+        Descending = $true
+    }
+
+    Write-Success "Found $($backups.Count) backup(s)"
+    return $backups
+}
+
+# ============================================================================
+# BACKUP SELECTION (single combined list + browse + validation loop)
+# ============================================================================
+
+function Select-Backup {
+    param($backups)
+
+    Write-Header "SELECT BACKUP TO RESTORE"
+
+    if ($backups.Count -eq 0) {
+        Write-Warning "No backups found in the default location."
+    } else {
+        for ($i = 0; $i -lt $backups.Count; $i++) {
+            $backup = $backups[$i]
+
+            Write-Host ""
+            Write-Host "[$i] " -ForegroundColor Yellow -NoNewline
+            Write-Host $backup.OriginalName -ForegroundColor White -NoNewline
+            if ($i -eq 0) { Write-Host " (most recent)" -ForegroundColor DarkGray -NoNewline }
+            if ($backup.IsCompressed) { Write-Host " [COMPRESSED]" -ForegroundColor Magenta } else { Write-Host "" }
+
+            Write-Host "    Backup Date: $($backup.BackupDate)" -ForegroundColor Gray
+            Write-Host "    Size: $($backup.SizeGB) GB" -ForegroundColor Gray
+            Write-Host "    Location: $($backup.FolderPath)" -ForegroundColor DarkGray
+
+            if ($backup.HasConfig -or $backup.HasWSLConf) {
+                $extras = @()
+                if ($backup.HasConfig) { $extras += ".wslconfig" }
+                if ($backup.HasWSLConf) { $extras += "wsl.conf" }
+                Write-Host "    Includes: $($extras -join ', ')" -ForegroundColor Cyan
+            }
+        }
+        Write-Host ""
+    }
+
+    Write-Host "[B] Browse for backup folder" -ForegroundColor Yellow
+    Write-Host "[Z] Browse for backup ZIP file" -ForegroundColor Yellow
+    Write-Host "[Q] Quit" -ForegroundColor Yellow
+
+    while ($true) {
+        Write-Host ""
+        $promptText = if ($backups.Count -gt 0) { "Select backup to restore (Enter = 0)" } else { "Select an option" }
+        $selection = (Read-Host $promptText).Trim()
+
+        if ([string]::IsNullOrWhiteSpace($selection) -and $backups.Count -gt 0) { $selection = "0" }
+
+        if ($selection -match '^(?i)q$') { return $null }
+
+        if ($selection -match '^(?i)b$') {
+            Write-Info "Opening folder picker (drag & drop a folder, or click Browse)..."
+            $folderPath = Show-FolderDropPicker -Description "Select WSL Backup Folder" -InitialDirectory $BackupPath
+
+            if ($null -eq $folderPath -or $folderPath -isnot [string] -or [string]::IsNullOrWhiteSpace($folderPath)) {
+                Write-Warning "No folder selected."
+                continue
+            }
+
+            $vhdxPath = Join-Path $folderPath "ext4.vhdx"
+            if (!(Test-Path $vhdxPath)) {
+                Write-Error-Custom "No ext4.vhdx found in the selected folder: $folderPath"
+                continue
+            }
+
+            $folderName = Split-Path $folderPath -Leaf
+            $distroName = if ($folderName -match '^(.+?)_\d{4}-\d{2}-\d{2}') { $matches[1] } else { $folderName }
+            $vhdxSize = (Get-Item $vhdxPath).Length / 1GB
+
+            return [PSCustomObject]@{
+                FolderPath  = $folderPath
+                VHDXPath    = $vhdxPath
+                OriginalName = $distroName
+                SizeGB      = [math]::Round($vhdxSize, 2)
+                IsCompressed = $false
+                HasConfig   = (Test-Path (Join-Path $folderPath ".wslconfig"))
+                HasWSLConf  = (Test-Path (Join-Path $folderPath "wsl.conf"))
+            }
+        }
+
+        if ($selection -match '^(?i)z$') {
+            Write-Info "Opening file browser..."
+            $zipPath = Show-FileBrowser -Title "Select WSL Backup ZIP File" -InitialDirectory $BackupPath
+
+            if ($null -eq $zipPath -or $zipPath -isnot [string] -or [string]::IsNullOrWhiteSpace($zipPath)) {
+                Write-Warning "No file selected."
+                continue
+            }
+
+            if (!(Test-Path $zipPath)) {
+                Write-Error-Custom "The selected file does not exist or could not be accessed: $zipPath"
+                continue
+            }
+
+            $zipBaseName = [System.IO.Path]::GetFileNameWithoutExtension($zipPath)
+            $distroName = if ($zipBaseName -match '^(.+?)_\d{4}-\d{2}-\d{2}') { $matches[1] } else { $zipBaseName }
+            $zipFile = Get-Item $zipPath
+
+            return [PSCustomObject]@{
+                FolderPath  = $zipPath
+                OriginalName = $distroName
+                SizeGB      = [math]::Round($zipFile.Length / 1GB, 2)
+                IsCompressed = $true
+                HasConfig   = $false
+                HasWSLConf  = $false
+            }
+        }
+
+        $index = 0
+        if ([int]::TryParse($selection, [ref]$index)) {
+            if ($index -ge 0 -and $index -lt $backups.Count) { return $backups[$index] }
+            Write-Warning "Please enter a number between 0 and $($backups.Count - 1)"
+        } else {
+            Write-Warning "Invalid selection. Enter a number, B for folder, Z for ZIP, or Q to quit."
+        }
+    }
+}
+
+# ============================================================================
+# DEFAULT USER HANDLING
+# ============================================================================
+
+function Get-DefaultUsername {
+    param($backup)
+
+    $metadataPath = if ($backup.IsCompressed) { $null } else { Join-Path $backup.FolderPath "backup_metadata.json" }
+
+    if ($metadataPath -and (Test-Path $metadataPath)) {
+        try {
+            $metadata = Get-Content $metadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($metadata.DefaultUser) { return $metadata.DefaultUser }
+        } catch {
+            # Silently fall through to default below
+        }
+    }
+    return $env:USERNAME
+}
+
+function Set-WSLDefaultUser {
+    param([string]$distroName, [string]$username)
+
+    Write-Host ""
+    Write-Host "Setting default user to '$username'..." -ForegroundColor Cyan
+
+    try {
+        $uid = wsl -d $distroName -e bash -c "id -u $username" 2>$null
+
+        if ([string]::IsNullOrWhiteSpace($uid) -or $LASTEXITCODE -ne 0) {
+            Write-Warning "User '$username' not found in distribution. Will default to root."
+            Write-Info "You can create the user later and set it as default manually."
+            return $false
+        }
+    } catch {
+        Write-Warning "Could not verify user '$username' exists: $_"
+        return $false
+    }
+
+    # Preferred: the officially supported 'wsl --manage' command (current WSL
+    # versions). Falls back to editing /etc/wsl.conf directly (also officially
+    # documented) if that flag isn't available. Neither approach touches Windows
+    # registry internals.
+    $null = wsl --manage $distroName --set-default-user $username 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Success "Default user set to '$username'"
+        return $true
+    }
+
+    Write-Info "'wsl --manage --set-default-user' isn't available on this WSL version - falling back to /etc/wsl.conf"
+
+    $escapedUser = $username -replace "'", "'\\''"
+    $mergeScript = @"
+set -e
+touch /etc/wsl.conf
+if grep -q '^\[user\]' /etc/wsl.conf; then
+    awk -v user='$escapedUser' '
+        BEGIN{insection=0; done=0}
+        /^\[user\]/{print; insection=1; next}
+        /^\[/{ if(insection && !done){print "default=" user; done=1}; insection=0; print; next }
+        insection && /^default=/{print "default=" user; done=1; next}
+        {print}
+        END{ if(insection && !done) print "default=" user }
+    ' /etc/wsl.conf > /etc/wsl.conf.tmp
+    mv /etc/wsl.conf.tmp /etc/wsl.conf
+else
+    printf '\n[user]\ndefault=%s\n' '$escapedUser' >> /etc/wsl.conf
+fi
+"@
+
+    $result = wsl -d $distroName -u root -e bash -c $mergeScript 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Success "Default user set to '$username' via /etc/wsl.conf"
+        Write-Info "Run 'wsl --terminate $distroName' and relaunch it for the change to take effect"
+        return $true
+    }
+
+    Write-Warning "Failed to set default user: $result"
+    return $false
+}
+
+# ============================================================================
+# RESTORE
+# ============================================================================
+
+function Restore-WSLBackup {
+    param($backup, $newDistroName, $installLocation, $defaultUsername)
+
+    Write-Header "RESTORING WSL BACKUP"
+    Start-StepCounter -total 8
+
+    $tempExtractPath = $null
+
+    try {
+        # Step 1: verify / extract
+        if ($backup.IsCompressed) {
+            Write-NextStep "Extracting compressed backup..."
+            $extractPath = Join-Path $env:TEMP "WSL_Restore_$(Get-Date -Format 'yyyyMMddHHmmss')"
+            Expand-Archive -Path $backup.FolderPath -DestinationPath $extractPath -Force
+
+            $vhdxFile = Get-ChildItem -Path $extractPath -Filter "ext4.vhdx" -Recurse | Select-Object -First 1
+            if (!$vhdxFile) {
+                Write-Error-Custom "No VHDX file found in compressed backup!"
+                return $false
+            }
+            $vhdxPath = $vhdxFile.FullName
+            $tempExtractPath = $extractPath
+            Write-Success "Backup extracted"
+        } else {
+            Write-NextStep "Verifying backup..."
+            $vhdxPath = $backup.VHDXPath
+            if (!(Test-Path $vhdxPath)) {
+                Write-Error-Custom "VHDX file not found: $vhdxPath"
+                return $false
+            }
+            Write-Success "Backup verified"
+        }
+
+        # Step 2: resolve any distro name collision (loops until resolved)
+        Write-NextStep "Checking for existing distribution..."
+        while ($true) {
+            $existingDistros = Get-ExistingDistros
+            if ($existingDistros -notcontains $newDistroName) {
+                Write-Success "Distribution name '$newDistroName' is available"
+                break
+            }
+
+            Write-Warning "Distribution '$newDistroName' already exists!"
+            Write-Host ""
+            Write-Host "  [1] Unregister existing and replace" -ForegroundColor White
+            Write-Host "  [2] Choose a different name" -ForegroundColor White
+            Write-Host "  [3] Cancel restore" -ForegroundColor White
+            Write-Host ""
+            $choice = Read-Host "Select option"
+
+            if ($choice -eq '1') {
+                Write-Warning "Unregistering existing distribution '$newDistroName'..."
+                wsl --unregister $newDistroName | Out-Null
+                Write-Success "Existing distribution removed"
+            } elseif ($choice -eq '2') {
+                $newDistroName = Read-HostWithDefault -Prompt "Enter a new distribution name" `
+                    -Validate { param($n) Test-ValidDistroName $n } `
+                    -ValidationMessage 'Name cannot be empty or contain \ / : * ? " < > |'
+            } else {
+                Write-Host "Restore cancelled." -ForegroundColor Yellow
+                return $false
+            }
+        }
+
+        # Step 3: disk space check
+        Write-NextStep "Checking available disk space..."
+        try {
+            $qualifier = Split-Path -Path $installLocation -Qualifier
+            $drive = [System.IO.DriveInfo]::new($qualifier)
+            $freeGB = [math]::Round($drive.AvailableFreeSpace / 1GB, 2)
+            $neededGB = if ($backup.IsCompressed) { [math]::Round($backup.SizeGB * 3, 2) } else { $backup.SizeGB }
+
+            if ($freeGB -lt $neededGB) {
+                Write-Warning "Low disk space on $qualifier - $freeGB GB free, approximately $neededGB GB needed"
+                if (!(Confirm-Action -Prompt "Continue anyway?" -DefaultYes $false)) {
+                    Write-Host "Restore cancelled." -ForegroundColor Yellow
+                    return $false
+                }
+            } else {
+                Write-Success "Sufficient disk space ($freeGB GB free on $qualifier)"
+            }
+        } catch {
+            Write-Info "Could not determine free disk space - continuing"
+        }
+
+        # Step 4: install location
+        Write-NextStep "Preparing install location..."
+        if (!(Test-Path $installLocation)) {
+            New-Item -ItemType Directory -Path $installLocation -Force | Out-Null
+            Write-Success "Install location created: $installLocation"
+        } else {
+            $existingItems = Get-ChildItem -Path $installLocation -Force -ErrorAction SilentlyContinue
+            if ($existingItems) {
+                Write-Warning "Install location already contains files: $installLocation"
+                if (!(Confirm-Action -Prompt "Continue using this location anyway?" -DefaultYes $false)) {
+                    Write-Host "Restore cancelled." -ForegroundColor Yellow
+                    return $false
+                }
+            } else {
+                # wsl --import has a known quirk where importing into an already-existing
+                # (even empty) folder can spuriously report failure with the misleading
+                # message "The operation completed successfully." Removing and recreating
+                # the empty folder avoids triggering it.
+                Remove-Item -Path $installLocation -Force -ErrorAction SilentlyContinue
+                New-Item -ItemType Directory -Path $installLocation -Force | Out-Null
+                Write-Success "Using fresh empty location: $installLocation"
+            }
+        }
+
+        # Step 5: shutdown WSL
+        Write-NextStep "Shutting down WSL..."
+        wsl --shutdown
+        Start-Sleep -Seconds 2
+        Write-Success "WSL shutdown complete"
+
+        # Step 6: import
+        Write-NextStep "Importing distribution (this can take several minutes for large backups)..."
+        Write-Info "Running: wsl --import $newDistroName $installLocation $vhdxPath --vhd"
+        Write-Host ""
+
+        # Deliberately NOT using Start-Process with redirected stdio here. wsl.exe
+        # is known to report an unreliable/garbage exit code (sometimes paired with
+        # the misleading text "The operation completed successfully.") when its
+        # console is redirected instead of interactive. Calling it directly lets it
+        # inherit the real console, so it prints its own native progress and
+        # $LASTEXITCODE reflects what actually happened. As a bonus, passing the
+        # path variables directly (rather than via -ArgumentList) means PowerShell
+        # handles arguments containing spaces correctly with no manual quoting.
+        & wsl.exe --import $newDistroName $installLocation $vhdxPath --vhd
+        $importExitCode = $LASTEXITCODE
+
+        if ($importExitCode -ne 0) {
+            # Even without redirection, wsl.exe has occasionally been reported to
+            # return a non-zero code for an import that actually succeeded.
+            # Double-check before giving up.
+            Start-Sleep -Seconds 1
+            $postImportDistros = Get-ExistingDistros
+            if ($postImportDistros -contains $newDistroName) {
+                Write-Warning "wsl.exe returned a non-zero exit code, but '$newDistroName' now appears in 'wsl --list' - treating as a successful import."
+            } else {
+                Write-Error-Custom "Failed to import distribution!"
+                Write-Host "`nExit code: $importExitCode" -ForegroundColor Red
+                Write-Host "`nPossible causes:" -ForegroundColor Yellow
+                Write-Host "  - VHDX file is corrupted" -ForegroundColor Gray
+                Write-Host "  - Install location path is invalid or too long" -ForegroundColor Gray
+                Write-Host "  - Insufficient disk space" -ForegroundColor Gray
+                Write-Host "  - VHDX is still locked by another process" -ForegroundColor Gray
+                Write-Host "  - WSL is not properly shut down" -ForegroundColor Gray
+                return $false
+            }
+        }
+        Write-Success "Distribution imported successfully"
+
+        # Step 7: config files
+        Write-NextStep "Restoring configuration files..."
+        $configRestored = $false
+        $configFolder = if ($backup.IsCompressed) { $tempExtractPath } else { $backup.FolderPath }
+
+        $wslConfigBackup = Join-Path $configFolder ".wslconfig"
+        if (Test-Path $wslConfigBackup) {
+            if (Confirm-Action -Prompt "Restore .wslconfig?" -DefaultYes $true) {
+                Copy-Item $wslConfigBackup -Destination "$env:USERPROFILE\.wslconfig" -Force
+                Write-Info ".wslconfig restored"
+                $configRestored = $true
+            }
+        }
+
+        $wslConfBackup = Join-Path $configFolder "wsl.conf"
+        if (Test-Path $wslConfBackup) {
+            if (Confirm-Action -Prompt "Restore wsl.conf to /etc/wsl.conf?" -DefaultYes $true) {
+                wsl -d $newDistroName -e bash -c "exit" 2>$null | Out-Null
+
+                $mountPath = "\\wsl`$\$newDistroName\etc"
+                $waited = 0
+                while (!(Test-Path $mountPath) -and $waited -lt 10) {
+                    Start-Sleep -Seconds 1
+                    $waited++
+                }
+
+                try {
+                    Copy-Item $wslConfBackup -Destination (Join-Path $mountPath "wsl.conf") -Force -ErrorAction Stop
+                    Write-Info "wsl.conf restored"
+                    $configRestored = $true
+                } catch {
+                    Write-Warning "Could not restore wsl.conf automatically. Manual restoration required."
+                }
+            }
+        }
+
+        if (!$configRestored) { Write-Info "No configuration files restored" }
+
+        # Step 8: default user
+        # Runs after config restore so it isn't clobbered by a wsl.conf restored
+        # from the backup above.
+        Write-NextStep "Configuring default user..."
+        if (![string]::IsNullOrWhiteSpace($defaultUsername)) {
+            $userSet = Set-WSLDefaultUser -distroName $newDistroName -username $defaultUsername
+            if (!$userSet) { Write-Info "Distribution will start as root user" }
+        } else {
+            Write-Info "No default user specified - will start as root"
+        }
+
+        return $true
+
+    } catch {
+        Write-Error-Custom "Restore failed: $_"
+        Write-Host $_.ScriptStackTrace -ForegroundColor Red
+        return $false
+    } finally {
+        if ($tempExtractPath -and (Test-Path $tempExtractPath)) {
+            try {
+                Remove-Item -Path $tempExtractPath -Recurse -Force -ErrorAction SilentlyContinue
+            } catch {
+                # Silently ignore cleanup errors
+            }
+        }
+    }
+}
+
+# ============================================================================
+# MAIN SCRIPT EXECUTION
+# ============================================================================
+
+try {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
+
+    if (-NOT $isAdmin) {
+        Write-Host ""
+        Write-Host "=============================================================" -ForegroundColor Red
+        Write-Host "  ERROR: This script must be run as Administrator!" -ForegroundColor Red
+        Write-Host "=============================================================" -ForegroundColor Red
+        Write-Host "`nRight-click PowerShell and select 'Run as Administrator'" -ForegroundColor Yellow
+        Pause-Script
+        exit 1
+    }
+
+    Write-Header "WSL RESTORE - INTERACTIVE MODE"
+
+    if ([string]::IsNullOrWhiteSpace($BackupPath)) {
+        Write-Host "`nNo backup location specified." -ForegroundColor Cyan
+        Write-Host "Drag & drop your WSL backups folder onto the window that opens, or click Browse." -ForegroundColor Gray
+        $selectedFolder = Show-FolderDropPicker -Description "Select WSL Backups Folder" -InitialDirectory $env:USERPROFILE
+
+        if ($null -eq $selectedFolder -or $selectedFolder -isnot [string] -or [string]::IsNullOrWhiteSpace($selectedFolder)) {
+            Write-Warning "No folder selected. Exiting."
+            Pause-Script
+            exit
+        }
+
+        $BackupPath = $selectedFolder
+        Write-Success "Backup location set to: $BackupPath"
+    }
+
+    if (-not $DefaultInstallRoot) {
+        $driveQualifier = Split-Path -Path $BackupPath -Qualifier -ErrorAction SilentlyContinue
+        if (-not $driveQualifier) { $driveQualifier = "C:" }
+        $DefaultInstallRoot = Join-Path $driveQualifier "WSL"
+    }
+
+    $backups = Find-Backups -path $BackupPath
+    $selectedBackup = Select-Backup -backups $backups
+
+    if ($null -eq $selectedBackup) {
+        Write-Host "`nRestore cancelled." -ForegroundColor Yellow
+        Pause-Script
+        exit 0
+    }
+
+    Write-Host ""
+    Write-Host "Selected backup:" -ForegroundColor Cyan
+    Write-Host "  Name: $($selectedBackup.OriginalName)" -ForegroundColor White
+    Write-Host "  Size: $($selectedBackup.SizeGB) GB" -ForegroundColor White
+    Write-Host "  Location: $($selectedBackup.FolderPath)" -ForegroundColor White
+
+    Write-Host ""
+    $newDistroName = Read-HostWithDefault -Prompt "Enter name for restored distribution" `
+        -Default $selectedBackup.OriginalName `
+        -Validate { param($n) Test-ValidDistroName $n } `
+        -ValidationMessage 'Name cannot be empty or contain \ / : * ? " < > |'
+
+    Write-Host ""
+    $defaultLocation = Join-Path $DefaultInstallRoot $newDistroName
+    $installLocation = Read-HostWithDefault -Prompt "Enter install location" -Default $defaultLocation
+
+    Write-Host ""
+    $suggestedUsername = Get-DefaultUsername -backup $selectedBackup
+    Write-Host "(This is the user you'll be logged in as when starting the distro)" -ForegroundColor Gray
+    $defaultUsername = Read-HostWithDefault -Prompt "Enter default username" -Default $suggestedUsername
+
+    Write-Header "CONFIRM RESTORE SETTINGS"
+    $compressedTag = if ($selectedBackup.IsCompressed) { " [COMPRESSED]" } else { "" }
+    Write-Host "  Backup:            $($selectedBackup.OriginalName)$compressedTag" -ForegroundColor White
+    Write-Host "  Backup Location:   $($selectedBackup.FolderPath)" -ForegroundColor White
+    Write-Host "  New Distro Name:   $newDistroName" -ForegroundColor White
+    Write-Host "  Install Location:  $installLocation" -ForegroundColor White
+    Write-Host "  Default User:      $defaultUsername" -ForegroundColor White
+    Write-Host ""
+
+    if (!(Confirm-Action -Prompt "Proceed with restore?" -DefaultYes $true)) {
+        Write-Host "`nRestore cancelled." -ForegroundColor Yellow
+        Pause-Script
+        exit 0
+    }
+
+    $success = Restore-WSLBackup -backup $selectedBackup -newDistroName $newDistroName -installLocation $installLocation -defaultUsername $defaultUsername
+
+    if ($success) {
+        Write-Host ""
+        Write-Host "=============================================================" -ForegroundColor Green
+        Write-Host "  RESTORE COMPLETE!" -ForegroundColor Green
+        Write-Host "=============================================================" -ForegroundColor Green
+
+        Write-Host "`nDistribution Name: $newDistroName" -ForegroundColor White
+        Write-Host "Install Location: $installLocation" -ForegroundColor White
+
+        Write-Host "`nTo start your restored distribution:" -ForegroundColor Cyan
+        Write-Host "  wsl -d $newDistroName" -ForegroundColor White
+
+        Write-Host "`nTo set as default:" -ForegroundColor Cyan
+        Write-Host "  wsl --set-default $newDistroName" -ForegroundColor White
+
+        Write-Host ""
+        if (Confirm-Action -Prompt "Start the distribution now?" -DefaultYes $true) {
+            Write-Host "`nStarting $newDistroName..." -ForegroundColor Yellow
+            wsl -d $newDistroName
+        }
+    } else {
+        Write-Host ""
+        Write-Host "=============================================================" -ForegroundColor Red
+        Write-Host "  RESTORE FAILED!" -ForegroundColor Red
+        Write-Host "=============================================================" -ForegroundColor Red
+        Write-Host "`nThe restore operation did not complete successfully." -ForegroundColor Yellow
+        Write-Host "Please check the error messages above for details." -ForegroundColor Yellow
+    }
+
+} catch {
+    Write-Host ""
+    Write-Host "=============================================================" -ForegroundColor Red
+    Write-Host "  UNEXPECTED ERROR OCCURRED!" -ForegroundColor Red
+    Write-Host "=============================================================" -ForegroundColor Red
+    Write-Host "`nError details: $_" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor Red
+} finally {
+    Pause-Script
+}

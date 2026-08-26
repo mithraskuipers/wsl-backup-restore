@@ -1,0 +1,10 @@
+# Backup artifacts if run from inside the repo
+*.vhdx
+*.zip
+backup_metadata.json
+RESTORE.txt
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
