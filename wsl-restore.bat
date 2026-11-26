@@ -11,6 +11,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-gsudo powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0wsl-restore.ps1"
+rem Show the drag-and-drop window before elevation. Windows blocks Explorer drag-and-drop
+rem into elevated windows; the picker starts gsudo itself after the folder is selected.
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0wsl-restore.ps1" -PickerOnly
 
 endlocal

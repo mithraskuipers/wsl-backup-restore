@@ -3,7 +3,8 @@
 
 param(
     [string]$BackupPath = "",
-    [string]$DefaultInstallRoot
+    [string]$DefaultInstallRoot,
+    [switch]$PickerOnly
 )
 
 # ============================================================================
@@ -176,8 +177,8 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Select WSL Backups Folder"
-$form.Size = New-Object System.Drawing.Size(480, 260)
+$form.Text = "Choose a WSL backup folder"
+$form.ClientSize = New-Object System.Drawing.Size(540, 300)
 $form.StartPosition = "CenterScreen"
 $form.TopMost = $true
 $form.FormBorderStyle = "FixedDialog"
@@ -185,27 +186,29 @@ $form.MaximizeBox = $false
 $form.MinimizeBox = $false
 
 $dropLabel = New-Object System.Windows.Forms.Label
-$dropLabel.Text = "$PickerDescription`n`nDrag && drop a folder here"
+$dropLabel.Text = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
 $dropLabel.TextAlign = "MiddleCenter"
 $dropLabel.Dock = "Fill"
-$dropLabel.BackColor = [System.Drawing.Color]::WhiteSmoke
+$dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
+$dropLabel.ForeColor = [System.Drawing.Color]::FromArgb(45, 65, 85)
 $dropLabel.BorderStyle = "FixedSingle"
-$dropLabel.Font = New-Object System.Drawing.Font("Segoe UI", 11)
+$dropLabel.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 11)
+$dropLabel.Padding = New-Object System.Windows.Forms.Padding(24)
 $dropLabel.AllowDrop = $true
 
 $buttonPanel = New-Object System.Windows.Forms.Panel
 $buttonPanel.Dock = "Bottom"
-$buttonPanel.Height = 45
+$buttonPanel.Height = 54
 
 $browseButton = New-Object System.Windows.Forms.Button
 $browseButton.Text = "Browse..."
-$browseButton.Size = New-Object System.Drawing.Size(110, 32)
-$browseButton.Location = New-Object System.Drawing.Point(240, 6)
+$browseButton.Size = New-Object System.Drawing.Size(120, 34)
+$browseButton.Location = New-Object System.Drawing.Point(266, 10)
 
 $cancelButton = New-Object System.Windows.Forms.Button
 $cancelButton.Text = "Cancel"
-$cancelButton.Size = New-Object System.Drawing.Size(110, 32)
-$cancelButton.Location = New-Object System.Drawing.Point(360, 6)
+$cancelButton.Size = New-Object System.Drawing.Size(120, 34)
+$cancelButton.Location = New-Object System.Drawing.Point(400, 10)
 
 $buttonPanel.Controls.Add($browseButton)
 $buttonPanel.Controls.Add($cancelButton)
@@ -215,18 +218,32 @@ $form.Controls.Add($buttonPanel)
 $dropLabel.Add_DragEnter({
     if ($args[1].Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
         $args[1].Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
+        $dropLabel.Text = "RELEASE TO USE THIS FOLDER`n`nBackup folders and folders containing backups are accepted."
     } else {
         $args[1].Effect = [System.Windows.Forms.DragDropEffects]::None
+        $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(252, 232, 232)
+        $dropLabel.Text = "That item cannot be used here.`n`nDrop a folder from File Explorer, or choose Browse."
     }
+})
+
+$dropLabel.Add_DragLeave({
+    $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
+    $dropLabel.Text = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
 })
 
 $dropLabel.Add_DragDrop({
     $paths = $args[1].Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
     if ($paths -and $paths.Count -gt 0) {
         $p = $paths[0]
-        if ((Test-Path $p) -and !(Get-Item $p).PSIsContainer) { $p = Split-Path $p -Parent }
-        Set-Content -Path $ResultFile -Value $p -Encoding UTF8
-        $form.Close()
+        if ((Test-Path -LiteralPath $p) -and !(Get-Item -LiteralPath $p).PSIsContainer) { $p = Split-Path -LiteralPath $p -Parent }
+        if (Test-Path -LiteralPath $p -PathType Container) {
+            Set-Content -Path $ResultFile -Value $p -Encoding UTF8
+            $form.Close()
+        } else {
+            $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(252, 232, 232)
+            $dropLabel.Text = "This folder is unavailable.`n`nDrop a folder from File Explorer, or choose Browse."
+        }
     }
 })
 
@@ -851,6 +868,17 @@ function Restore-WSLBackup {
 # ============================================================================
 
 try {
+    if ($PickerOnly) {
+        $chosenFolder = Show-FolderDropPicker -Description "Choose the folder containing your WSL backups" -InitialDirectory $env:USERPROFILE
+        if (![string]::IsNullOrWhiteSpace($chosenFolder)) {
+            # Keep the path inside PowerShell so Unicode and spaces survive the
+            # handoff to the elevated restore process unchanged.
+            & gsudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -BackupPath $chosenFolder
+            exit $LASTEXITCODE
+        }
+        exit 0
+    }
+
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
 
     if (-NOT $isAdmin) {
