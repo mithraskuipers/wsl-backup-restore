@@ -976,10 +976,29 @@ try {
     if ($PickerOnly) {
         $chosenBackup = Show-FolderDropPicker -Description "Choose the folder containing your WSL backups" -InitialDirectory $env:USERPROFILE
         if ($chosenBackup) {
-            # Keep the path inside PowerShell so Unicode and spaces survive the
-            # handoff to the elevated restore process unchanged.
-            & gsudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -BackupPath $chosenBackup.FolderPath -SelectedVhdxPath $chosenBackup.VHDXPath
-            exit $LASTEXITCODE
+            # Pass paths through a request file. gsudo parses command-line
+            # switches itself, so forwarding -BackupPath and a spaced path
+            # directly can leave the elevated script without its value.
+            $runnerPath = [System.IO.Path]::GetTempFileName() + ".ps1"
+            $request = @{
+                ScriptPath = $PSCommandPath
+                BackupPath = $chosenBackup.FolderPath
+                VhdxPath = $chosenBackup.VHDXPath
+            } | ConvertTo-Json -Compress
+            $requestBase64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request))
+            $runnerCode = @"
+`$requestJson = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$requestBase64'))
+`$request = `$requestJson | ConvertFrom-Json
+& `$request.ScriptPath -BackupPath `$request.BackupPath -SelectedVhdxPath `$request.VhdxPath
+"@
+            Set-Content -LiteralPath $runnerPath -Value $runnerCode -Encoding UTF8
+            try {
+                & gsudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runnerPath
+                $restoreExitCode = $LASTEXITCODE
+            } finally {
+                Remove-Item -LiteralPath $runnerPath -Force -ErrorAction SilentlyContinue
+            }
+            exit $restoreExitCode
         }
         exit 0
     }
