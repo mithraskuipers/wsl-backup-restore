@@ -4,7 +4,8 @@
 param(
     [string]$BackupPath = "",
     [string]$DefaultInstallRoot,
-    [switch]$PickerOnly
+    [switch]$PickerOnly,
+    [string]$SelectedVhdxPath = ""
 )
 
 # ============================================================================
@@ -167,36 +168,54 @@ function Show-FolderDropPicker {
     # reason. If the picker process can't be launched at all, this falls back to
     # Show-FolderBrowser so the user is never left stuck.
     $resultFile = [System.IO.Path]::GetTempFileName()
+    $vhdxResultFile = [System.IO.Path]::GetTempFileName()
     $pickerScript = [System.IO.Path]::GetTempFileName() + ".ps1"
     Remove-Item $resultFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $vhdxResultFile -Force -ErrorAction SilentlyContinue
 
     $pickerCode = @'
-param([string]$ResultFile, [string]$InitialDir, [string]$PickerDescription)
+param([string]$ResultFile, [string]$VhdxResultFile, [string]$InitialDir, [string]$PickerDescription)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Choose a WSL backup folder"
-$form.ClientSize = New-Object System.Drawing.Size(540, 300)
+$form.ClientSize = New-Object System.Drawing.Size(720, 540)
 $form.StartPosition = "CenterScreen"
 $form.TopMost = $true
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 $form.MinimizeBox = $false
 $form.Tag = $null
-$idleText = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
+$idleText = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC."
 
 $dropLabel = New-Object System.Windows.Forms.Label
 $dropLabel.Text = $idleText
 $dropLabel.TextAlign = "MiddleCenter"
-$dropLabel.Dock = "Fill"
+$dropLabel.Location = New-Object System.Drawing.Point(16, 16)
+$dropLabel.Size = New-Object System.Drawing.Size(688, 155)
 $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
 $dropLabel.ForeColor = [System.Drawing.Color]::FromArgb(45, 65, 85)
 $dropLabel.BorderStyle = "FixedSingle"
 $dropLabel.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 11)
-$dropLabel.Padding = New-Object System.Windows.Forms.Padding(24)
+$dropLabel.Padding = New-Object System.Windows.Forms.Padding(16)
 $dropLabel.AllowDrop = $true
+
+$listTitle = New-Object System.Windows.Forms.Label
+$listTitle.Text = "BACKUPS IN THIS FOLDER"
+$listTitle.Location = New-Object System.Drawing.Point(16, 182)
+$listTitle.Size = New-Object System.Drawing.Size(688, 34)
+$listTitle.Padding = New-Object System.Windows.Forms.Padding(14, 10, 0, 0)
+$listTitle.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 10)
+$listTitle.ForeColor = [System.Drawing.Color]::FromArgb(45, 65, 85)
+
+$backupList = New-Object System.Windows.Forms.ListBox
+$backupList.Location = New-Object System.Drawing.Point(16, 216)
+$backupList.Size = New-Object System.Drawing.Size(688, 250)
+$backupList.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+$backupList.IntegralHeight = $false
+$backupList.DisplayMember = "Display"
 
 $buttonPanel = New-Object System.Windows.Forms.Panel
 $buttonPanel.Dock = "Bottom"
@@ -222,7 +241,41 @@ $buttonPanel.Controls.Add($browseButton)
 $buttonPanel.Controls.Add($continueButton)
 $buttonPanel.Controls.Add($cancelButton)
 $form.Controls.Add($dropLabel)
+$form.Controls.Add($backupList)
+$form.Controls.Add($listTitle)
 $form.Controls.Add($buttonPanel)
+$form.AcceptButton = $continueButton
+$form.CancelButton = $cancelButton
+
+$loadBackupFolder = {
+    param([string]$FolderPath)
+    $backupList.Items.Clear()
+    $form.Tag = $FolderPath
+    $candidates = @()
+    $candidates += Get-ChildItem -LiteralPath $FolderPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+    foreach ($childFolder in (Get-ChildItem -LiteralPath $FolderPath -Directory -ErrorAction SilentlyContinue)) {
+        $candidates += Get-ChildItem -LiteralPath $childFolder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+    }
+    foreach ($candidate in $candidates) {
+        $backupList.Items.Add([PSCustomObject]@{
+            Display = "{0}    |    {1:N2} GB    |    {2}" -f $candidate.BaseName, ($candidate.Length / 1GB), $candidate.DirectoryName
+            Path = $candidate.FullName
+        }) | Out-Null
+    }
+    $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
+    if ($candidates.Count -eq 0) {
+        $dropLabel.Text = "FOLDER SELECTED`n`n$FolderPath`n`nNo .vhdx files found here or one folder below."
+        $continueButton.Enabled = $false
+    } else {
+        $dropLabel.Text = "FOLDER SELECTED`n`n$FolderPath`n`nSelect a backup below, then Continue."
+        $backupList.SelectedIndex = 0
+        $continueButton.Enabled = $true
+    }
+}
+
+$backupList.Add_SelectedIndexChanged({
+    $continueButton.Enabled = ($null -ne $backupList.SelectedItem)
+})
 
 $dropLabel.Add_DragEnter({
     if ($args[1].Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
@@ -248,14 +301,7 @@ $dropLabel.Add_DragDrop({
         if ((Test-Path -LiteralPath $p) -and !(Get-Item -LiteralPath $p).PSIsContainer) { $p = Split-Path -LiteralPath $p -Parent }
         if (Test-Path -LiteralPath $p -PathType Container) {
             $selectedPath = (Get-Item -LiteralPath $p).FullName
-            $vhdxCount = @(Get-ChildItem -LiteralPath $selectedPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
-            foreach ($childFolder in (Get-ChildItem -LiteralPath $selectedPath -Directory -ErrorAction SilentlyContinue)) {
-                $vhdxCount += @(Get-ChildItem -LiteralPath $childFolder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
-            }
-            $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
-            $dropLabel.Text = "FOLDER READY`n`n$selectedPath`n`nFound $vhdxCount VHDX backup file(s). Click Continue to choose one."
-            $form.Tag = $selectedPath
-            $continueButton.Enabled = $true
+            & $loadBackupFolder $selectedPath
         } else {
             $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(252, 232, 232)
             $dropLabel.Text = "This folder is unavailable.`n`nDrop a folder from File Explorer, or choose Browse."
@@ -268,21 +314,15 @@ $browseButton.Add_Click({
     $folder = $shell.BrowseForFolder(0, $PickerDescription, 0, 17)
     if ($folder) {
         $selectedPath = $folder.Self.Path
-        $vhdxCount = @(Get-ChildItem -LiteralPath $selectedPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
-        foreach ($childFolder in (Get-ChildItem -LiteralPath $selectedPath -Directory -ErrorAction SilentlyContinue)) {
-            $vhdxCount += @(Get-ChildItem -LiteralPath $childFolder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
-        }
-        $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
-        $dropLabel.Text = "FOLDER READY`n`n$selectedPath`n`nFound $vhdxCount VHDX backup file(s). Click Continue to choose one."
-        $form.Tag = $selectedPath
-        $continueButton.Enabled = $true
+        & $loadBackupFolder $selectedPath
     }
 })
 
 $continueButton.Add_Click({
     $selectedPath = [string]$form.Tag
-    if ($selectedPath -and (Test-Path -LiteralPath $selectedPath -PathType Container)) {
+    if ($form.Tag -and $null -ne $backupList.SelectedItem) {
         Set-Content -Path $ResultFile -Value $selectedPath -Encoding UTF8
+        Set-Content -Path $VhdxResultFile -Value $backupList.SelectedItem.Path -Encoding UTF8
         $form.Close()
     }
 })
@@ -296,23 +336,36 @@ $cancelButton.Add_Click({ $form.Close() })
 
     try {
         & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $pickerScript `
-            -ResultFile $resultFile -InitialDir $InitialDirectory -PickerDescription $Description
+            -ResultFile $resultFile -VhdxResultFile $vhdxResultFile -InitialDir $InitialDirectory -PickerDescription $Description
     } catch {
         Write-Warning "Drag-and-drop picker could not be launched - falling back to the standard folder browser."
         Remove-Item $pickerScript -Force -ErrorAction SilentlyContinue
-        return (Show-FolderBrowser -Description $Description -InitialDirectory $InitialDirectory)
+        $folderPath = Show-FolderBrowser -Description $Description -InitialDirectory $InitialDirectory
+        if ($folderPath) {
+            $vhdx = Get-ChildItem -LiteralPath $folderPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$vhdx) {
+                foreach ($child in (Get-ChildItem -LiteralPath $folderPath -Directory -ErrorAction SilentlyContinue)) {
+                    $vhdx = Get-ChildItem -LiteralPath $child.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($vhdx) { break }
+                }
+            }
+            return [PSCustomObject]@{ FolderPath = $folderPath; VHDXPath = if ($vhdx) { $vhdx.FullName } else { "" } }
+        }
+        return $null
     }
 
     Remove-Item $pickerScript -Force -ErrorAction SilentlyContinue
 
-    if (Test-Path $resultFile) {
-        $content = (Get-Content $resultFile -Raw -ErrorAction SilentlyContinue)
-        Remove-Item $resultFile -Force -ErrorAction SilentlyContinue
-        if (![string]::IsNullOrWhiteSpace($content)) {
-            return $content.Trim()
+    if ((Test-Path $resultFile) -and (Test-Path $vhdxResultFile)) {
+        $folder = (Get-Content $resultFile -Raw -ErrorAction SilentlyContinue).Trim()
+        $vhdx = (Get-Content $vhdxResultFile -Raw -ErrorAction SilentlyContinue).Trim()
+        Remove-Item $resultFile, $vhdxResultFile -Force -ErrorAction SilentlyContinue
+        if (![string]::IsNullOrWhiteSpace($folder) -and ![string]::IsNullOrWhiteSpace($vhdx)) {
+            return [PSCustomObject]@{ FolderPath = $folder; VHDXPath = $vhdx }
         }
     }
 
+    Remove-Item $resultFile, $vhdxResultFile -Force -ErrorAction SilentlyContinue
     return $null
 }
 
@@ -535,19 +588,28 @@ function Select-Backup {
 
         if ($selection -match '^(?i)b$') {
             Write-Info "Opening folder picker (drag & drop a folder, or click Browse)..."
-            $folderPath = Show-FolderDropPicker -Description "Select WSL Backup Folder" -InitialDirectory $BackupPath
+            $folderSelection = Show-FolderDropPicker -Description "Select WSL Backup Folder" -InitialDirectory $BackupPath
 
-            if ($null -eq $folderPath -or $folderPath -isnot [string] -or [string]::IsNullOrWhiteSpace($folderPath)) {
+            if ($null -eq $folderSelection -or [string]::IsNullOrWhiteSpace($folderSelection.FolderPath)) {
                 Write-Warning "No folder selected."
                 continue
             }
+            $folderPath = $folderSelection.FolderPath
 
-            $vhdxFile = Get-ChildItem -LiteralPath $folderPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (!$vhdxFile) {
+            $vhdxPath = $folderSelection.VHDXPath
+            if (!$vhdxPath) {
+                $vhdxFile = Get-ChildItem -LiteralPath $folderPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if (!$vhdxFile) {
+                    $vhdxFile = Get-ChildItem -LiteralPath $folderPath -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                        Get-ChildItem -LiteralPath $_.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+                    } | Select-Object -First 1
+                }
+                if ($vhdxFile) { $vhdxPath = $vhdxFile.FullName }
+            }
+            if (!$vhdxPath) {
                 Write-Error-Custom "No .vhdx file found in the selected folder: $folderPath"
                 continue
             }
-            $vhdxPath = $vhdxFile.FullName
 
             $folderName = Split-Path $folderPath -Leaf
             $distroName = if ($folderName -match '^(.+?)_\d{4}-\d{2}-\d{2}') { $matches[1] } else { $folderName }
@@ -912,11 +974,11 @@ function Restore-WSLBackup {
 
 try {
     if ($PickerOnly) {
-        $chosenFolder = Show-FolderDropPicker -Description "Choose the folder containing your WSL backups" -InitialDirectory $env:USERPROFILE
-        if (![string]::IsNullOrWhiteSpace($chosenFolder)) {
+        $chosenBackup = Show-FolderDropPicker -Description "Choose the folder containing your WSL backups" -InitialDirectory $env:USERPROFILE
+        if ($chosenBackup) {
             # Keep the path inside PowerShell so Unicode and spaces survive the
             # handoff to the elevated restore process unchanged.
-            & gsudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -BackupPath $chosenFolder
+            & gsudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -BackupPath $chosenBackup.FolderPath -SelectedVhdxPath $chosenBackup.VHDXPath
             exit $LASTEXITCODE
         }
         exit 0
@@ -939,15 +1001,16 @@ try {
     if ([string]::IsNullOrWhiteSpace($BackupPath)) {
         Write-Host "`nNo backup location specified." -ForegroundColor Cyan
         Write-Host "Drag & drop your WSL backups folder onto the window that opens, or click Browse." -ForegroundColor Gray
-        $selectedFolder = Show-FolderDropPicker -Description "Select WSL Backups Folder" -InitialDirectory $env:USERPROFILE
+        $folderSelection = Show-FolderDropPicker -Description "Select WSL Backups Folder" -InitialDirectory $env:USERPROFILE
 
-        if ($null -eq $selectedFolder -or $selectedFolder -isnot [string] -or [string]::IsNullOrWhiteSpace($selectedFolder)) {
+        if ($null -eq $folderSelection -or [string]::IsNullOrWhiteSpace($folderSelection.FolderPath)) {
             Write-Warning "No folder selected. Exiting."
             Pause-Script
             exit
         }
 
-        $BackupPath = $selectedFolder
+        $BackupPath = $folderSelection.FolderPath
+        $SelectedVhdxPath = $folderSelection.VHDXPath
         Write-Success "Backup location set to: $BackupPath"
     }
 
@@ -958,7 +1021,11 @@ try {
     }
 
     $backups = Find-Backups -path $BackupPath
-    $selectedBackup = Select-Backup -backups $backups
+    $selectedBackup = if ($SelectedVhdxPath) {
+        $backups | Where-Object { $_.VHDXPath -eq $SelectedVhdxPath } | Select-Object -First 1
+    } else {
+        Select-Backup -backups $backups
+    }
 
     if ($null -eq $selectedBackup) {
         Write-Host "`nRestore cancelled." -ForegroundColor Yellow
