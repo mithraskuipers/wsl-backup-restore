@@ -975,6 +975,28 @@ function Restore-WSLBackup {
 try {
     if ($PickerOnly) {
         $chosenBackup = Show-FolderDropPicker -Description "Choose the folder containing your WSL backups" -InitialDirectory $env:USERPROFILE
+        # If the custom window could not return a selection (for example, a
+        # blocked WinForms host), fall back to the Windows folder dialog so
+        # startup never drops straight into an empty console flow.
+        if (!$chosenBackup) {
+            $fallbackFolder = Show-FolderBrowser -Description "Choose the folder containing your WSL backups"
+            if ($fallbackFolder) {
+                $fallbackFiles = @()
+                $fallbackFiles += Get-ChildItem -LiteralPath $fallbackFolder -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+                foreach ($child in (Get-ChildItem -LiteralPath $fallbackFolder -Directory -ErrorAction SilentlyContinue)) {
+                    $fallbackFiles += Get-ChildItem -LiteralPath $child.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+                }
+                if ($fallbackFiles.Count -eq 1) {
+                    $chosenBackup = [PSCustomObject]@{ FolderPath = $fallbackFolder; VHDXPath = $fallbackFiles[0].FullName }
+                } elseif ($fallbackFiles.Count -gt 1) {
+                    Write-Host "The selected folder contains multiple VHDX files. Reopen the restore launcher to choose one in the backup picker." -ForegroundColor Yellow
+                    Pause-Script
+                } else {
+                    Write-Host "No .vhdx files were found in that folder or its immediate subfolders." -ForegroundColor Yellow
+                    Pause-Script
+                }
+            }
+        }
         if ($chosenBackup) {
             # Pass paths through a request file. gsudo parses command-line
             # switches itself, so forwarding -BackupPath and a spaced path
@@ -1023,9 +1045,21 @@ try {
         $folderSelection = Show-FolderDropPicker -Description "Select WSL Backups Folder" -InitialDirectory $env:USERPROFILE
 
         if ($null -eq $folderSelection -or [string]::IsNullOrWhiteSpace($folderSelection.FolderPath)) {
-            Write-Warning "No folder selected. Exiting."
-            Pause-Script
-            exit
+            $fallbackFolder = Show-FolderBrowser -Description "Select the folder containing your WSL backups"
+            if ($fallbackFolder) {
+                $fallbackFiles = @()
+                $fallbackFiles += Get-ChildItem -LiteralPath $fallbackFolder -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+                foreach ($child in (Get-ChildItem -LiteralPath $fallbackFolder -Directory -ErrorAction SilentlyContinue)) {
+                    $fallbackFiles += Get-ChildItem -LiteralPath $child.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+                }
+                if ($fallbackFiles.Count -gt 0) {
+                    $folderSelection = [PSCustomObject]@{ FolderPath = $fallbackFolder; VHDXPath = if ($fallbackFiles.Count -eq 1) { $fallbackFiles[0].FullName } else { "" } }
+                }
+            }
+            if ($null -eq $folderSelection -or [string]::IsNullOrWhiteSpace($folderSelection.FolderPath)) {
+                Write-Warning "No folder selected. Restore cancelled."
+                exit 0
+            }
         }
 
         $BackupPath = $folderSelection.FolderPath
