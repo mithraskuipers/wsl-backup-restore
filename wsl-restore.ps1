@@ -184,9 +184,11 @@ $form.TopMost = $true
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 $form.MinimizeBox = $false
+$form.Tag = $null
+$idleText = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
 
 $dropLabel = New-Object System.Windows.Forms.Label
-$dropLabel.Text = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
+$dropLabel.Text = $idleText
 $dropLabel.TextAlign = "MiddleCenter"
 $dropLabel.Dock = "Fill"
 $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
@@ -198,19 +200,26 @@ $dropLabel.AllowDrop = $true
 
 $buttonPanel = New-Object System.Windows.Forms.Panel
 $buttonPanel.Dock = "Bottom"
-$buttonPanel.Height = 54
+$buttonPanel.Height = 58
 
 $browseButton = New-Object System.Windows.Forms.Button
 $browseButton.Text = "Browse..."
 $browseButton.Size = New-Object System.Drawing.Size(120, 34)
-$browseButton.Location = New-Object System.Drawing.Point(266, 10)
+$browseButton.Location = New-Object System.Drawing.Point(132, 12)
+
+$continueButton = New-Object System.Windows.Forms.Button
+$continueButton.Text = "Continue"
+$continueButton.Size = New-Object System.Drawing.Size(120, 34)
+$continueButton.Location = New-Object System.Drawing.Point(266, 12)
+$continueButton.Enabled = $false
 
 $cancelButton = New-Object System.Windows.Forms.Button
 $cancelButton.Text = "Cancel"
 $cancelButton.Size = New-Object System.Drawing.Size(120, 34)
-$cancelButton.Location = New-Object System.Drawing.Point(400, 10)
+$cancelButton.Location = New-Object System.Drawing.Point(400, 12)
 
 $buttonPanel.Controls.Add($browseButton)
+$buttonPanel.Controls.Add($continueButton)
 $buttonPanel.Controls.Add($cancelButton)
 $form.Controls.Add($dropLabel)
 $form.Controls.Add($buttonPanel)
@@ -229,7 +238,7 @@ $dropLabel.Add_DragEnter({
 
 $dropLabel.Add_DragLeave({
     $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
-    $dropLabel.Text = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC.`n`nFolders containing backup files and subfolders are accepted."
+    $dropLabel.Text = $idleText
 })
 
 $dropLabel.Add_DragDrop({
@@ -238,8 +247,15 @@ $dropLabel.Add_DragDrop({
         $p = $paths[0]
         if ((Test-Path -LiteralPath $p) -and !(Get-Item -LiteralPath $p).PSIsContainer) { $p = Split-Path -LiteralPath $p -Parent }
         if (Test-Path -LiteralPath $p -PathType Container) {
-            Set-Content -Path $ResultFile -Value $p -Encoding UTF8
-            $form.Close()
+            $selectedPath = (Get-Item -LiteralPath $p).FullName
+            $vhdxCount = @(Get-ChildItem -LiteralPath $selectedPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
+            foreach ($childFolder in (Get-ChildItem -LiteralPath $selectedPath -Directory -ErrorAction SilentlyContinue)) {
+                $vhdxCount += @(Get-ChildItem -LiteralPath $childFolder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
+            }
+            $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
+            $dropLabel.Text = "FOLDER READY`n`n$selectedPath`n`nFound $vhdxCount VHDX backup file(s). Click Continue to choose one."
+            $form.Tag = $selectedPath
+            $continueButton.Enabled = $true
         } else {
             $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(252, 232, 232)
             $dropLabel.Text = "This folder is unavailable.`n`nDrop a folder from File Explorer, or choose Browse."
@@ -251,7 +267,22 @@ $browseButton.Add_Click({
     $shell = New-Object -ComObject Shell.Application
     $folder = $shell.BrowseForFolder(0, $PickerDescription, 0, 17)
     if ($folder) {
-        Set-Content -Path $ResultFile -Value $folder.Self.Path -Encoding UTF8
+        $selectedPath = $folder.Self.Path
+        $vhdxCount = @(Get-ChildItem -LiteralPath $selectedPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
+        foreach ($childFolder in (Get-ChildItem -LiteralPath $selectedPath -Directory -ErrorAction SilentlyContinue)) {
+            $vhdxCount += @(Get-ChildItem -LiteralPath $childFolder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue).Count
+        }
+        $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
+        $dropLabel.Text = "FOLDER READY`n`n$selectedPath`n`nFound $vhdxCount VHDX backup file(s). Click Continue to choose one."
+        $form.Tag = $selectedPath
+        $continueButton.Enabled = $true
+    }
+})
+
+$continueButton.Add_Click({
+    $selectedPath = [string]$form.Tag
+    if ($selectedPath -and (Test-Path -LiteralPath $selectedPath -PathType Container)) {
+        Set-Content -Path $ResultFile -Value $selectedPath -Encoding UTF8
         $form.Close()
     }
 })
@@ -373,16 +404,24 @@ function Find-Backups {
         return $backups
     }
 
-    # Look for backup folders
-    $folders = Get-ChildItem -Path $path -Directory -ErrorAction SilentlyContinue
-
+    # Backups may be a VHDX directly inside the selected folder, or inside a
+    # child folder. Do not require the conventional ext4.vhdx filename: WSL's
+    # --import --vhd accepts a VHDX with any filename.
+    $vhdxFiles = @()
+    $vhdxFiles += Get-ChildItem -LiteralPath $path -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+    $folders = Get-ChildItem -LiteralPath $path -Directory -ErrorAction SilentlyContinue
     foreach ($folder in $folders) {
-        $vhdxPath = Join-Path $folder.FullName "ext4.vhdx"
-        $metadataPath = Join-Path $folder.FullName "backup_metadata.json"
+        $vhdxFiles += Get-ChildItem -LiteralPath $folder.FullName -File -Filter "*.vhdx" -ErrorAction SilentlyContinue
+    }
 
-        if (Test-Path $vhdxPath) {
+    foreach ($vhdxFile in $vhdxFiles) {
+        $backupFolder = $vhdxFile.Directory
+        $vhdxPath = $vhdxFile.FullName
+        $metadataPath = Join-Path $backupFolder.FullName "backup_metadata.json"
+
+        if (Test-Path -LiteralPath $vhdxPath) {
             $distroName = "Unknown"
-            $backupDate = $folder.CreationTime.ToString("yyyy-MM-dd HH:mm:ss")
+            $backupDate = $vhdxFile.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
 
             if (Test-Path $metadataPath) {
                 try {
@@ -394,22 +433,25 @@ function Find-Backups {
                 }
             }
 
-            if ($distroName -eq "Unknown" -and $folder.Name -match '^(.+?)_\d{4}-\d{2}-\d{2}') {
+            if ($distroName -eq "Unknown" -and $backupFolder.Name -match '^(.+?)_\d{4}-\d{2}-\d{2}') {
                 $distroName = $matches[1]
+            }
+            if ($distroName -eq "Unknown") {
+                $distroName = if ($backupFolder.FullName -eq (Get-Item -LiteralPath $path).FullName) { $vhdxFile.BaseName } else { $backupFolder.Name }
             }
 
             $vhdxSize = 0
-            try { $vhdxSize = (Get-Item $vhdxPath).Length / 1GB } catch { $vhdxSize = 0 }
+            try { $vhdxSize = $vhdxFile.Length / 1GB } catch { $vhdxSize = 0 }
 
             $backups += [PSCustomObject]@{
-                FolderName  = $folder.Name
-                FolderPath  = $folder.FullName
+                FolderName  = $backupFolder.Name
+                FolderPath  = $backupFolder.FullName
                 VHDXPath    = $vhdxPath
                 SizeGB      = [math]::Round($vhdxSize, 2)
                 BackupDate  = $backupDate
                 OriginalName = $distroName
-                HasConfig   = (Test-Path (Join-Path $folder.FullName ".wslconfig"))
-                HasWSLConf  = (Test-Path (Join-Path $folder.FullName "wsl.conf"))
+                HasConfig   = (Test-Path (Join-Path $backupFolder.FullName ".wslconfig"))
+                HasWSLConf  = (Test-Path (Join-Path $backupFolder.FullName "wsl.conf"))
                 IsCompressed = $false
             }
         }
@@ -500,11 +542,12 @@ function Select-Backup {
                 continue
             }
 
-            $vhdxPath = Join-Path $folderPath "ext4.vhdx"
-            if (!(Test-Path $vhdxPath)) {
-                Write-Error-Custom "No ext4.vhdx found in the selected folder: $folderPath"
+            $vhdxFile = Get-ChildItem -LiteralPath $folderPath -File -Filter "*.vhdx" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$vhdxFile) {
+                Write-Error-Custom "No .vhdx file found in the selected folder: $folderPath"
                 continue
             }
+            $vhdxPath = $vhdxFile.FullName
 
             $folderName = Split-Path $folderPath -Leaf
             $distroName = if ($folderName -match '^(.+?)_\d{4}-\d{2}-\d{2}') { $matches[1] } else { $folderName }
