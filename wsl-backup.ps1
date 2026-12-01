@@ -334,7 +334,7 @@ Start-Sleep 2
 $distros = Get-WSLRegistryDistros
 $vhdxFiles = Find-AllVHDXFiles
 
-$options = Show-DistroSelection $distros $vhdxFiles
+$options = @(Show-DistroSelection $distros $vhdxFiles)
 $selected = Get-UserSelection $options
 
 if ($null -eq $selected) { Pause-Script; exit }
