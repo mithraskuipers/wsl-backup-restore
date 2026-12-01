@@ -13,9 +13,13 @@ param(
 # ============================================================================
 
 function Pause-Script {
+    if ($script:HasPaused) { return }
+    $script:HasPaused = $true
     Write-Host "`nPress any key to exit..." -ForegroundColor Cyan
     $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
 }
+
+$script:HasPaused = $false
 
 trap {
     Write-Host "`nAn error occurred: $_" -ForegroundColor Red
@@ -188,6 +192,7 @@ $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 $form.MinimizeBox = $false
 $form.Tag = $null
+$form.AllowDrop = $true
 $idleText = "DROP YOUR BACKUP FOLDER HERE`n`nOr choose Browse to find it on your PC."
 
 $dropLabel = New-Object System.Windows.Forms.Label
@@ -216,6 +221,7 @@ $backupList.Size = New-Object System.Drawing.Size(688, 250)
 $backupList.Font = New-Object System.Drawing.Font("Segoe UI", 10)
 $backupList.IntegralHeight = $false
 $backupList.DisplayMember = "Display"
+$backupList.AllowDrop = $true
 
 $buttonPanel = New-Object System.Windows.Forms.Panel
 $buttonPanel.Dock = "Bottom"
@@ -277,7 +283,7 @@ $backupList.Add_SelectedIndexChanged({
     $continueButton.Enabled = ($null -ne $backupList.SelectedItem)
 })
 
-$dropLabel.Add_DragEnter({
+$dragEnterHandler = {
     if ($args[1].Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
         $args[1].Effect = [System.Windows.Forms.DragDropEffects]::Copy
         $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(221, 241, 229)
@@ -287,14 +293,14 @@ $dropLabel.Add_DragEnter({
         $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(252, 232, 232)
         $dropLabel.Text = "That item cannot be used here.`n`nDrop a folder from File Explorer, or choose Browse."
     }
-})
+}
 
-$dropLabel.Add_DragLeave({
+$dragLeaveHandler = {
     $dropLabel.BackColor = [System.Drawing.Color]::FromArgb(245, 248, 252)
     $dropLabel.Text = $idleText
-})
+}
 
-$dropLabel.Add_DragDrop({
+$dragDropHandler = {
     $paths = $args[1].Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
     if ($paths -and $paths.Count -gt 0) {
         $p = $paths[0]
@@ -307,7 +313,15 @@ $dropLabel.Add_DragDrop({
             $dropLabel.Text = "This folder is unavailable.`n`nDrop a folder from File Explorer, or choose Browse."
         }
     }
-})
+}
+
+# Accept drops across the whole picker, so users do not have to target the
+# relatively small instruction label precisely.
+foreach ($dropTarget in @($dropLabel, $backupList, $form)) {
+    $dropTarget.Add_DragEnter($dragEnterHandler)
+    $dropTarget.Add_DragLeave($dragLeaveHandler)
+    $dropTarget.Add_DragDrop($dragDropHandler)
+}
 
 $browseButton.Add_Click({
     $shell = New-Object -ComObject Shell.Application
@@ -1161,5 +1175,7 @@ try {
     Write-Host "`nError details: $_" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
 } finally {
-    Pause-Script
+    # The non-elevated picker launcher should close after the elevated restore
+    # process finishes. Only the interactive restore console needs a final pause.
+    if (-not $PickerOnly) { Pause-Script }
 }

@@ -1,6 +1,6 @@
 # WSL Backup Restore
 
-Interactive PowerShell scripts to back up and restore WSL distributions on Windows. Both scripts walk you through every choice with prompts and folder pickers, so there is nothing to configure by hand.
+Interactive PowerShell tools to back up and restore WSL distributions on Windows. Start with `wsl-manager.bat` for one menu that gives access to both workflows.
 
 ## Features
 
@@ -21,14 +21,17 @@ Interactive PowerShell scripts to back up and restore WSL distributions on Windo
 
 - Windows 10 or 11 with WSL2 installed
 - PowerShell (built in to Windows)
-- Administrator rights (both scripts self-elevate through `gsudo`)
-- [gsudo](https://github.com/gerardog/gsudo) installed and on your PATH
+- [gsudo](https://github.com/gerardog/gsudo) installed and on your PATH; the launchers elevate the backup and restore workflows when needed
 
 ## Usage
 
+### Unified tool
+
+Run `wsl-manager.bat`, then choose **B** to back up, **R** to restore, or **Q** to quit. The manager stays open so you can run another operation without launching it again. It runs without elevation; each workflow requests elevation only when needed.
+
 ### Backup
 
-Run `wsl-backup.bat`. It elevates itself through `gsudo` and launches `wsl-backup.ps1`.
+The unified tool launches `wsl-backup.bat`. You can also run that launcher directly; it elevates through `gsudo` and launches `wsl-backup.ps1`.
 
 1. Choose a folder to save the backup in, and optionally a subfolder name.
 2. Pick which WSL distribution to back up from the list, or enter a VHDX path manually.
@@ -36,7 +39,7 @@ Run `wsl-backup.bat`. It elevates itself through `gsudo` and launches `wsl-backu
 
 ### Restore
 
-Run `wsl-restore.bat`. It elevates itself through `gsudo` and launches `wsl-restore.ps1`.
+The unified tool launches `wsl-restore.bat`. You can also run that launcher directly, normally and without choosing “Run as administrator.” It opens the backup picker first, then elevates the restore after you choose a backup. Windows blocks drag-and-drop from File Explorer into elevated windows, so starting the launcher elevated disables drag-and-drop; Browse remains available in that case.
 
 1. Drag and drop your backups folder onto the picker window, or click Browse.
 2. Pick a backup from the list, or browse directly for a backup folder or ZIP file.
