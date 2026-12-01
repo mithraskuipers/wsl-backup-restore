@@ -1,6 +1,8 @@
 # WSL Backup Restore
 
-Interactive PowerShell tools to back up and restore WSL distributions on Windows. Start with `wsl-manager.bat` for one menu that gives access to both workflows.
+Interactive tools to back up and restore WSL distributions on Windows.
+
+**End-user entry point: run `START HERE.bat`.** Choose Backup or Restore from its menu. The other `.bat` files launch one workflow directly; the `.ps1` files contain the implementation.
 
 ## Features
 
@@ -27,11 +29,11 @@ Interactive PowerShell tools to back up and restore WSL distributions on Windows
 
 ### Unified tool
 
-Run `wsl-manager.bat`, then choose **B** to back up, **R** to restore, or **Q** to quit. The manager stays open so you can run another operation without launching it again. It runs without elevation; each workflow requests elevation only when needed.
+Run `START HERE.bat`, then choose **B** to back up, **R** to restore, or **Q** to quit. The menu stays open so you can run another operation without launching it again. It runs without elevation; each workflow requests elevation only when needed.
 
 ### Backup
 
-The unified tool launches `wsl-backup.bat`. You can also run that launcher directly; it elevates through `gsudo` and launches `wsl-backup.ps1`.
+The unified menu launches `wsl-backup.bat`. You can also run that launcher directly; it elevates through `gsudo` and launches `wsl-backup.ps1`.
 
 1. Choose a folder to save the backup in, and optionally a subfolder name.
 2. Pick which WSL distribution to back up from the list, or enter a VHDX path manually.
@@ -39,7 +41,7 @@ The unified tool launches `wsl-backup.bat`. You can also run that launcher direc
 
 ### Restore
 
-The unified tool launches `wsl-restore.bat`. You can also run that launcher directly, normally and without choosing “Run as administrator.” It opens the backup picker first, then elevates the restore after you choose a backup. Windows blocks drag-and-drop from File Explorer into elevated windows, so starting the launcher elevated disables drag-and-drop; Browse remains available in that case.
+The unified menu launches `wsl-restore.bat`. You can also run that launcher directly, normally and without choosing “Run as administrator.” It opens the backup picker first, then elevates the restore after you choose a backup. Windows blocks drag-and-drop from File Explorer into elevated windows, so starting the launcher elevated disables drag-and-drop; Browse remains available in that case.
 
 1. Drag and drop your backups folder onto the picker window, or click Browse.
 2. Pick a backup from the list, or browse directly for a backup folder or ZIP file.
