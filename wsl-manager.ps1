@@ -24,8 +24,8 @@ while ($true) {
     }
 
     switch -Regex ($choice) {
-        '^(?i)b$' { $launcherName = "wsl-backup.bat"; break }
-        '^(?i)r$' { $launcherName = "wsl-restore.bat"; break }
+        '^(?i)b$' { $launcherName = "workflows\wsl-backup.bat"; break }
+        '^(?i)r$' { $launcherName = "workflows\wsl-restore.bat"; break }
         default {
             Write-Host "`nChoose B, R, or Q." -ForegroundColor Yellow
             Start-Sleep -Seconds 1
